@@ -7,7 +7,10 @@
 // The model itself is always supplied by the caller — this package never picks
 // a provider, reads an env var, or holds an API key.
 
-import { generateObject, generateText, streamObject, streamText } from "ai";
+import {
+  generateObject, generateText, jsonSchema, NoObjectGeneratedError,
+  NoOutputGeneratedError, streamObject, streamText, zodSchema,
+} from "ai";
 import type { z } from "zod";
 import { CoreloopError } from "./errors.ts";
 import type { CoreloopEventHandler, EventStage } from "./events.ts";
@@ -24,6 +27,9 @@ export type ModelRequest = {
   prompt: string;
   system?: string;
   temperature?: number;
+  abortSignal?: AbortSignal;
+  maxOutputTokens?: number;
+  maxRetries?: number;
   /** Strip model artifacts from every string in the result. Default: true. */
   sanitize?: boolean;
   /**
@@ -37,6 +43,12 @@ export type ModelRequest = {
 
 export type StructuredRequest<T> = ModelRequest & {
   schema: z.ZodType<T>;
+};
+
+export type StructuredResultRequest<T> = ModelRequest & {
+  // Input is generic #3 on Zod 3 and #2 on Zod 4. Only constrain output
+  // so schemas that transform into a different type infer T on both majors.
+  schema: z.ZodType<T, any, any> & { readonly _output: T };
 };
 
 /**
@@ -87,6 +99,9 @@ function callOptions(req: ModelRequest): Record<string, unknown> {
     ...(req.system ? { system: req.system } : {}),
     prompt: req.prompt,
     ...(req.temperature != null ? { temperature: req.temperature } : {}),
+    ...(req.abortSignal ? { abortSignal: req.abortSignal } : {}),
+    ...(req.maxOutputTokens != null ? { maxOutputTokens: req.maxOutputTokens } : {}),
+    ...(req.maxRetries != null ? { maxRetries: req.maxRetries } : {}),
   };
 }
 
@@ -254,5 +269,177 @@ export function streamProse(req: ProseRequest): ProseStream {
     })(),
     text,
     toTextStreamResponse: () => result.toTextStreamResponse(),
+  };
+}
+
+/** Stable fields across SDK majors. Missing usage is not a free call. */
+export type GenerationUsage = {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+};
+
+type FinishReason = "stop" | "length" | "content-filter" | "tool-calls" | "error" | "other" | "unknown";
+type IncompleteReason = Exclude<FinishReason, "stop"> | "empty" | "aborted" | "timeout";
+
+/** Only a finished, validated generation carries a persistable output. */
+export type GenerationResult<T> = {
+  modelId: string;
+  usage: GenerationUsage | null;
+  elapsedMs: number;
+} & (
+  | { status: "complete"; finishReason: "stop"; output: T }
+  | { status: "incomplete"; finishReason: FinishReason; reason: IncompleteReason }
+);
+
+type Metadata = {
+  finishReason?: string;
+  response?: { modelId?: string };
+  usage?: Partial<GenerationUsage>;
+};
+
+function tokenCounts(usage: Metadata["usage"]): GenerationUsage | null {
+  if (usage?.inputTokens == null && usage?.outputTokens == null && usage?.totalTokens == null) return null;
+  return {
+    inputTokens: usage.inputTokens ?? null,
+    outputTokens: usage.outputTokens ?? null,
+    totalTokens: usage.totalTokens ?? null,
+  };
+}
+
+function normalizeFinish(reason: string | undefined): FinishReason {
+  switch (reason) {
+    case "stop": case "length": case "content-filter": case "tool-calls": case "error": case "other":
+      return reason;
+    default: return "unknown";
+  }
+}
+
+function cancellation(signal: AbortSignal | undefined): "aborted" | "timeout" | undefined {
+  if (signal?.aborted) return signal.reason?.name === "TimeoutError" ? "timeout" : "aborted";
+}
+
+/**
+ * Do not even parse truncated output. A valid JSON prefix (or a parse error)
+ * is not a substitute for the model's stop signal.
+ */
+async function detailed<T>(
+  req: ModelRequest,
+  run: () => Promise<Metadata & { read: () => T | Promise<T>; aborted?: boolean }>,
+): Promise<GenerationResult<T>> {
+  const start = Date.now();
+  const metadata = (data: Metadata) => ({
+    modelId: data.response?.modelId ?? (typeof req.model === "string" ? req.model : req.model.modelId),
+    usage: tokenCounts(data.usage),
+    elapsedMs: Date.now() - start,
+  });
+  function incomplete(reason: IncompleteReason, data: Metadata): GenerationResult<T> {
+    req.onEvent?.({ type: "generation.failed", stage: req.stage ?? "verbalize", reason, at: Date.now() });
+    return { status: "incomplete", reason, finishReason: normalizeFinish(data.finishReason), ...metadata(data) };
+  }
+
+  try {
+    assertUsable(req);
+    const before = cancellation(req.abortSignal);
+    if (before) return incomplete(before, {});
+    const data = await run();
+    const cancelled = cancellation(req.abortSignal);
+    if (cancelled || data.aborted) return incomplete(cancelled ?? "aborted", data);
+    const finishReason = normalizeFinish(data.finishReason);
+    if (finishReason !== "stop") return incomplete(finishReason, data);
+    const output = await data.read();
+    const after = cancellation(req.abortSignal);
+    if (after) return incomplete(after, data);
+    if (typeof output === "string" && !output.trim()) return incomplete("empty", data);
+    return { status: "complete", finishReason, output, ...metadata(data) };
+  } catch (err) {
+    const cancelled = cancellation(req.abortSignal);
+    if (cancelled && req.model) return incomplete(cancelled, {});
+    // generateObject throws on a truncated JSON body before it returns a result.
+    if (NoObjectGeneratedError.isInstance(err)) {
+      const reason = normalizeFinish(err.finishReason);
+      if (reason !== "stop") return incomplete(reason, err);
+      if (!err.text?.trim()) return incomplete("empty", err);
+    }
+    if (NoOutputGeneratedError.isInstance(err)) return incomplete("unknown", {});
+    throw reportFailure(req, asApiError(err));
+  }
+}
+
+export function generateProseResult(req: ProseRequest): Promise<GenerationResult<string>> {
+  return detailed(req, async () => {
+    const result = await generateText(callOptions(req) as never);
+    return {
+      finishReason: result.finishReason,
+      response: result.response,
+      usage: result.usage,
+      read: () => req.sanitize === false ? result.text : sanitizeText(result.text),
+    };
+  });
+}
+
+export function generateStructuredResult<T>(req: StructuredResultRequest<T>): Promise<GenerationResult<T>> {
+  return detailed<T>(req, async () => {
+    // Give the provider its JSON contract, then validate the sanitized value
+    // here. Passing Zod directly AND parsing again would run transforms twice.
+    const schema = jsonSchema(await zodSchema(req.schema).jsonSchema);
+    const result = await generateObject({ ...callOptions(req), schema } as never);
+    return {
+      finishReason: result.finishReason,
+      response: result.response,
+      usage: result.usage,
+      read: () => req.schema.parseAsync(finish(result.object, req.sanitize)),
+    };
+  });
+}
+
+export type ProseResultStream = {
+  /** Unsanitized preview only. EOF does not imply success. */
+  textStream: AsyncIterable<string>;
+  /** Settles even if no preview is consumed. */
+  result: Promise<GenerationResult<string>>;
+};
+
+export function streamProseResult(req: ProseRequest): ProseResultStream {
+  let stream: ReturnType<typeof streamText> | undefined;
+  const result = detailed(req, async () => {
+    // The SDK logs raw provider errors by default. Consume its typed events
+    // instead, reporting one failure even if both consumers await the call.
+    stream = streamText({ ...callOptions(req), onError: () => {} } as never);
+    let text = "";
+    const data: Metadata & { aborted?: boolean } = {};
+    let failure: { error: unknown } | undefined;
+    for await (const part of stream.fullStream) {
+      switch (part.type) {
+        case "text-delta": text += part.text; break;
+        case "error": failure ??= part; break;
+        case "abort": data.aborted = true; break;
+        case "finish-step":
+          data.response = part.response;
+          data.usage = part.usage;
+          break;
+        case "finish":
+          data.finishReason = part.finishReason;
+          data.usage = part.totalUsage;
+          break;
+      }
+    }
+    if (failure) throw failure.error;
+    return { ...data, read: () => req.sanitize === false ? text : sanitizeText(text) };
+  });
+  result.catch(() => {}); // a preview-only consumer may never read result
+  return {
+    textStream: (async function* () {
+      try {
+        if (stream) yield* stream.textStream;
+      } catch (err) {
+        // The result owns error reporting and cancellation classification.
+        const final = await result;
+        if (final.status === "complete") throw asApiError(err);
+        return;
+      }
+      await result;
+    })(),
+    result,
   };
 }

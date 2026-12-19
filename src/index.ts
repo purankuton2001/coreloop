@@ -29,6 +29,13 @@ export {
 } from "./errors.ts";
 
 export {
+  type StructuredResultRequest,
+  type GenerationResult,
+  type GenerationUsage,
+  type ProseResultStream,
+  generateProseResult,
+  generateStructuredResult,
+  streamProseResult,
   type ModelLike,
   type DeepPartial,
   type ModelRequest,
@@ -44,6 +51,7 @@ export {
 
 export {
   type Engine,
+  type DetailedEngine,
   type EngineDefaults,
   type Bound,
   createEngine,

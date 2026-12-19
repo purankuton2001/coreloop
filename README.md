@@ -101,6 +101,32 @@ await engine.with({ model: google("gemini-2.5-pro") }).generateStructured({ sche
 （設計上の約束2は保たれる）。個別に渡した引数が常に優先。`model` が無いまま呼べば、
 今まで通り**呼び出した時点で** `not-configured` を投げる（生成時ではない）。
 
+#### 保存する前に生成の完了を確認する
+
+`createEngine` の戻り値（`DetailedEngine`）には、既存のメソッドに加えて終了理由を返す
+`generateProseResult`、`generateStructuredResult`、`streamProseResult` がある。
+単体の関数としても使える。従来の `Engine` 型を実装したモックはそのまま利用できる。
+
+```ts
+const { textStream, result } = engine.streamProseResult({
+  prompt: transcript, abortSignal: signal, maxOutputTokens: 800, maxRetries: 0,
+});
+for await (const delta of textStream) preview(delta);
+const final = await result;
+if (final.status === "complete") {
+  await save(final.output);
+} else {
+  showIncomplete(final.reason);
+}
+```
+
+途中の文字列はプレビュー専用。最終結果はプレビューを読まなくても確定する。
+`stop` 以外、空の本文、終了通知のない切断、中断（`aborted`）、期限切れ（`timeout`）では
+`incomplete` となり、`output` を持たない。通信やスキーマ検証の失敗は `CoreloopError`。
+どちらの状態でも `modelId`、`finishReason`、`elapsedMs`、`usage`（取得できない場合は `null`）を返す。
+構造化結果は整形後に Zod の変換・検証を一度だけ行う。引用を原文と照合する場合は
+`sanitize: false` で文字列を保持し、空白だけの引用はスキーマの `refine` で除外する。
+
 ### 2. 途中経過を出しながら採点する
 
 ```ts

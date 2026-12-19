@@ -13,6 +13,11 @@
 import type { CoreloopEventHandler } from "./events.ts";
 import {
   generateProse,
+  generateProseResult,
+  generateStructuredResult,
+  streamProseResult,
+  type GenerationResult,
+  type ProseResultStream,
   generateStructured,
   streamProse,
   streamStructured,
@@ -21,6 +26,7 @@ import {
   type ProseStream,
   type StreamStructuredRequest,
   type StructuredRequest,
+  type StructuredResultRequest,
 } from "./generate.ts";
 import { askNextQuestion, type AskNextQuestionArgs, type InterviewStep } from "./interview.ts";
 
@@ -47,6 +53,14 @@ export type Engine = {
   with(overrides: Partial<EngineDefaults>): Engine;
 };
 
+/** A factory-created engine. Existing custom Engine implementations remain valid. */
+export type DetailedEngine = Omit<Engine, "with"> & {
+  generateStructuredResult<T>(req: Bound<StructuredResultRequest<T>>): Promise<GenerationResult<T>>;
+  generateProseResult(req: Bound<ProseRequest>): Promise<GenerationResult<string>>;
+  streamProseResult(req: Bound<ProseRequest>): ProseResultStream;
+  with(overrides: Partial<EngineDefaults>): DetailedEngine;
+};
+
 type Common = { model?: ModelLike; temperature?: number; onEvent?: CoreloopEventHandler };
 
 /**
@@ -55,14 +69,13 @@ type Common = { model?: ModelLike; temperature?: number; onEvent?: CoreloopEvent
  * against null rather than truthiness — 0 is a temperature people actually use.
  */
 function withDefaults<A extends Common>(defaults: EngineDefaults, args: A): A {
-  return {
-    ...args,
-    model: args.model ?? defaults.model,
-    ...(args.temperature == null && defaults.temperature != null
-      ? { temperature: defaults.temperature }
-      : {}),
-    ...(args.onEvent == null && defaults.onEvent != null ? { onEvent: defaults.onEvent } : {}),
-  };
+  // Assign on a fresh copy to avoid multiplying the SDK's model-id union
+  // with each conditional spread on older peer versions.
+  const bound = { ...args };
+  bound.model ??= defaults.model;
+  if (defaults.temperature != null) bound.temperature ??= defaults.temperature;
+  if (defaults.onEvent != null) bound.onEvent ??= defaults.onEvent;
+  return bound;
 }
 
 /**
@@ -79,7 +92,7 @@ function withDefaults<A extends Common>(defaults: EngineDefaults, args: A): A {
  * throws `not-configured` when it is CALLED, not when it is created, so an app
  * that constructs one before it knows the key fails at the same point it does today.
  */
-export function createEngine(defaults: EngineDefaults): Engine {
+export function createEngine(defaults: EngineDefaults): DetailedEngine {
   const frozen: Readonly<EngineDefaults> = Object.freeze({ ...defaults });
 
   const forGeneration = <A extends Common & { sanitize?: boolean }>(args: A): A => ({
@@ -89,6 +102,15 @@ export function createEngine(defaults: EngineDefaults): Engine {
 
   return {
     defaults: frozen,
+    generateStructuredResult<T>(req: Bound<StructuredResultRequest<T>>) {
+      return generateStructuredResult(forGeneration(req) as StructuredResultRequest<T>);
+    },
+    generateProseResult(req) {
+      return generateProseResult(forGeneration(req) as ProseRequest);
+    },
+    streamProseResult(req) {
+      return streamProseResult(forGeneration(req) as ProseRequest);
+    },
     generateStructured<T>(req: Bound<StructuredRequest<T>>) {
       return generateStructured(forGeneration(req) as StructuredRequest<T>);
     },
