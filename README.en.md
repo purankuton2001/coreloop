@@ -112,6 +112,35 @@ provider choice, so design rule 2 holds. An explicit argument always wins, and a
 engine with no usable model still throws `not-configured` **when it is called**,
 not when it is created.
 
+#### Check completion before saving a generation
+
+`createEngine` returns a `DetailedEngine` with three additional methods,
+`generateProseResult`, `generateStructuredResult` and `streamProseResult`.
+All three also work as standalone functions. Existing mocks implementing
+`Engine` keep working.
+
+```ts
+const { textStream, result } = engine.streamProseResult({
+  prompt: transcript, abortSignal: signal, maxOutputTokens: 800, maxRetries: 0,
+});
+for await (const delta of textStream) preview(delta);
+const final = await result;
+if (final.status === "complete") {
+  await save(final.output);
+} else {
+  showIncomplete(final.reason);
+}
+```
+
+The raw stream is a preview. The final promise settles even without a preview
+reader. A non-stop finish, empty text, missing final event, user cancellation
+(`aborted`) or deadline (`timeout`) yields an `incomplete` result without an
+`output`. Transport and validation failures throw `CoreloopError`. Both result
+states include `modelId`, `finishReason`, `elapsedMs` and `usage` (null when
+unavailable). Structured results run Zod once after cleanup. For verbatim
+quote matching, set `sanitize: false` and reject whitespace-only quotes with
+a schema refinement.
+
 ### Ask the next question, not the next item on a list
 
 ```ts
